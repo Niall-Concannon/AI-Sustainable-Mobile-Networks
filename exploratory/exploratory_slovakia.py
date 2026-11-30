@@ -1,20 +1,22 @@
 """
 Mobile network energy dashboard.
 
-Main dataset: Dataset_01 (one CSV per radio band, LTE 2100 and NR 1800, with one row per
-base station, sector and 15-minute reading).
-Data comes from the sidebar upload (one or both CSV files), then from any CSV files found
-in a "data" folder next to this file (or one level up).
+Main dataset: Dataset_01. It has one CSV per radio band (NR 1800 = 5G and LTE 2100 = 4G).
+Each row is one sector of one base station at one 15-minute reading. The 5G (NR) file is
+loaded by default. The 4G file can be uploaded in the sidebar to add 4G to the picture.
 
-The app works at base-station (site) level. Each reading is one site at one timestamp, built
-from all of its sectors and both bands:
-  Energy  = radio unit energy (summed over sectors) + baseband energy (once per site)
-  load    = share of radio resources in use (RB utilization), averaged over sectors and bands, 0 to 1
-  Traffic = downlink + uplink data volume, summed over sectors and bands
-  Users   = RRC users (connected users), summed over sectors and bands
+The data is used at two levels:
+  df  = one row per base station per reading (all its sectors added together)
+  sec = one row per sector per reading
+
+How the columns are built:
+  Energy   = radio unit energy (added up over the sectors) + baseband energy (counted once per station)
+  load     = share of the radio capacity in use (RB utilization, in %), averaged over the bands loaded
+  Traffic  = downlink + uplink data volume
+  Users    = connected users (RRC users)
 """
-from functools import reduce
 from io import BytesIO
+from functools import reduce
 from pathlib import Path
 
 import numpy as np
@@ -27,19 +29,21 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 st.set_page_config(page_title="Mobile Network Energy Dashboard", layout="wide")
 
-# Folders searched for the dataset when nothing is uploaded.
-DATA_DIRS = [Path(__file__).parent / "data", Path(__file__).parent.parent / "data"]
-# Columns the app works with after the two band files have been combined.
+# Where to look for the dataset when nothing is uploaded: a "data" folder next to this file,
+# this folder itself, or a "data" folder one level up. The NR (5G) file is the default.
+HERE = Path(__file__).parent
+DATA_DIRS = [HERE / "data", HERE, HERE.parent / "data"]
+DEFAULT_BAND_TAG = "nr"
+
+# Columns the app needs after the files have been combined.
 REQUIRED = ["Time", "BS", "Energy", "load", "Traffic", "Users"]
 
-# Column names used in the raw Dataset_01 files. Each band file has the same columns with
-# a "4G " or "5G " prefix on the radio measurements.
+# Column names in the raw Dataset_01 files. The radio measurements carry a "4G " or "5G " prefix.
 KEYS = ["Base station", "Sector", "Timestamp"]
 RADIO, BASEBAND = "Radio unit energy consumption", "Baseband energy consumption"
 BANDS = ["4G", "5G"]
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
-# A gap longer than this between two readings breaks the line in time charts, so the
-# chart does not draw a misleading straight line across missing days.
+# A gap longer than this breaks a 15-minute line chart instead of joining across missing time.
 GAP = pd.Timedelta("3h")
 # Used to label the heatmap (pandas numbers Monday as 0).
 DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -53,6 +57,8 @@ PERIOD_NAMES = {"Daytime load": f"Daytime ({DAY_HOURS[0]:02d}:00 to {DAY_HOURS[-
                 "Evening load": f"Evening ({EVENING_HOURS[0]:02d}:00 to {EVENING_HOURS[-1] + 1:02d}:00)"}
 LOCATION_TYPES = ["Urban-like", "Rural-like", "Unclear"]
 LOCATION_COLORS = {"Urban-like": "#1f77b4", "Rural-like": "#2ca02c", "Unclear": "#9e9e9e"}
+RADIO_COLOR, BASEBAND_COLOR = "#1f77b4", "#ff7f0e"
+ENERGY_NOTE = "Energy is in the units of the dataset (the file does not say which)."
 
 
 # Data
@@ -82,46 +88,42 @@ def tidy_band(raw, band):
 
 
 def combine(frames):
-    """Join the band files and turn sector rows into one row per base station and timestamp."""
+    """Join the band files. Returns (one row per station and reading, one row per sector and reading)."""
     # The energy columns are identical in both band files (the radio unit and baseband are
-    # shared by the bands), so take them once. Adding the bands would double count energy.
+    # shared by the bands), so they are taken once. Adding the bands would double count energy.
     energy = (pd.concat([f[KEYS + [RADIO, BASEBAND]] for f in frames])
               .groupby(KEYS, as_index=False).first())
     bands = [f.drop(columns=[RADIO, BASEBAND]) for f in frames]
     sectors = reduce(lambda a, b: a.merge(b, on=KEYS, how="outer"), bands)
     sectors = energy.merge(sectors, on=KEYS, how="left")
 
-    # Per sector: load is the average of the bands, traffic and users are added up.
-    rb_cols = [c for c in sectors if c.startswith("rb_")]
-    sectors["load"] = sectors[rb_cols].mean(axis=1) / 100
+    # Per sector: load is the average of the bands loaded, traffic and users are added up.
+    sectors["load"] = sectors[[c for c in sectors if c.startswith("rb_")]].mean(axis=1)
     sectors["Traffic"] = sectors[[c for c in sectors if c.startswith("traffic_")]].sum(axis=1, min_count=1)
     sectors["Users"] = sectors[[c for c in sectors if c.startswith("users_")]].sum(axis=1, min_count=1)
+    sectors = sectors.rename(columns={"Base station": "BS", "Timestamp": "Time", RADIO: "Radio", BASEBAND: "Baseband"})
     # A few readings have no energy values at all, so they cannot be used.
-    sectors = sectors.dropna(subset=[RADIO, BASEBAND])
+    sectors = sectors.dropna(subset=["Radio", "Baseband"])
+    sectors = sectors[["BS", "Sector", "Time", "Radio", "Baseband", "load", "Traffic", "Users"]]
 
-    # Per site: radio energy is added up over sectors, but the baseband is shared by the
-    # whole site and is repeated on every sector row, so it is only counted once.
-    site = (sectors.groupby(["Base station", "Timestamp"])
-            .agg(Radio=(RADIO, "sum"), Baseband=(BASEBAND, "mean"), load=("load", "mean"),
+    # Per station: radio energy is added up over the sectors, but the baseband belongs to the
+    # whole station and is repeated on every sector row, so it is only counted once.
+    site = (sectors.groupby(["BS", "Time"])
+            .agg(Radio=("Radio", "sum"), Baseband=("Baseband", "mean"), load=("load", "mean"),
                  Traffic=("Traffic", "sum"), Users=("Users", "sum"), n_sectors=("Sector", "nunique"))
-            .reset_index().rename(columns={"Base station": "BS", "Timestamp": "Time"}))
-    # Drop readings where a sector is missing, because the site total would look too low.
+            .reset_index())
+    # Drop readings where a sector is missing, because the station total would look too low.
     site = site[site["n_sectors"] == site.groupby("BS")["n_sectors"].transform("max")]
     site["Energy"] = site["Radio"] + site["Baseband"]
-    return site.drop(columns="n_sectors")
+    return site.drop(columns="n_sectors"), sectors
 
 
-def clean(raw):
-    """Convert types, drop incomplete rows and add time features."""
-    df = raw.copy()
-    df["Time"] = pd.to_datetime(df["Time"], errors="coerce")
-    for col in ["Energy", "Radio", "Baseband", "load", "Traffic", "Users"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    # Drop rows with missing or invalid values and sort by time so the charts line up.
-    df = df.dropna(subset=REQUIRED).sort_values("Time").reset_index(drop=True)
+def add_time_features(df):
+    """Add hour, day of week and cyclic time features, and sort by time."""
+    df = df.sort_values("Time").reset_index(drop=True)
     df["hour"] = df["Time"].dt.hour
     df["dow"] = df["Time"].dt.dayofweek
-    # Readings are every 15 minutes, so use the time of day in hours with a fraction.
+    # Readings are every 15 minutes, so the time of day is in hours with a fraction.
     df["tod"] = df["hour"] + df["Time"].dt.minute / 60
     # Time of day and day of week repeat in a cycle (23:45 is right next to 00:00). Sine and
     # cosine encoding lets the model see that, which plain numbers would not.
@@ -131,34 +133,65 @@ def clean(raw):
     return df
 
 
+def clean(site, sectors):
+    """Drop incomplete rows, add time features and keep both tables in step."""
+    site = site.dropna(subset=REQUIRED)
+    sectors = sectors.dropna(subset=["Time", "BS", "Sector", "Radio", "load"])
+    # Keep only sector rows that belong to a complete station reading.
+    sectors = sectors.merge(site[["BS", "Time"]], on=["BS", "Time"])
+    return add_time_features(site), add_time_features(sectors)
+
+
+def complete_days(site, sectors):
+    """Keep only the days that are (nearly) as full as the fullest day.
+
+    In Dataset_01 some days have only a few base stations reporting, and the first and last
+    days are partial. Comparing those days with full days would be misleading, because the
+    average would depend on which stations happened to report.
+    """
+    per_day = site.groupby(site["Time"].dt.normalize()).size()
+    keep = per_day[per_day >= 0.9 * per_day.max()].index
+    if len(keep) == 0:
+        return site, sectors
+    return (site[site["Time"].dt.normalize().isin(keep)].reset_index(drop=True),
+            sectors[sectors["Time"].dt.normalize().isin(keep)].reset_index(drop=True))
+
+
 def default_files():
-    """Find the dataset files in the data folder."""
+    """Find the dataset in the data folder, preferring the NR (5G) file."""
     for folder in DATA_DIRS:
-        found = sorted(folder.rglob("*.csv")) if folder.exists() else []
-        if found:
-            return [(p.name, p.read_bytes()) for p in found]
+        if not folder.exists():
+            continue
+        found = sorted(folder.rglob("*.csv")) if folder.name == "data" else sorted(folder.glob("*.csv"))
+        nr = [p for p in found if DEFAULT_BAND_TAG in p.stem.lower().split("_")]
+        chosen = nr or found
+        if chosen:
+            return [(p.name, p.read_bytes()) for p in chosen]
     return []
 
 
 @st.cache_data(show_spinner="Loading data...")
-def load_data(uploaded):
+def load_data(uploaded, only_complete_days):
     # Priority: uploaded files, then the data folder. The bytes are passed in (not file
     # objects) so Streamlit can cache the result.
-    files, source = (uploaded, "Uploaded files") if uploaded else (default_files(), "data folder")
+    files, source = (uploaded, "uploaded files") if uploaded else (default_files(), "data folder")
     frames = []
     for name, content in files:
         raw = pd.read_csv(BytesIO(content))
         frames.append(tidy_band(raw, band_of(raw, name)))
     if not frames:
-        raise ValueError("No dataset found. Upload the Dataset_01 CSV files in the sidebar, "
-                         "or put them in a 'data' folder next to app.py.")
+        raise ValueError("No dataset found. Put Dataset_01_NR_1800.csv in a 'data' folder next to app.py, "
+                         "or upload the CSV in the sidebar.")
     bands = sorted(c[3:] for c in pd.concat(frames).filter(like="rb_").columns)
-    return clean(combine(frames)), f"{source} ({', '.join(bands)})"
+    site, sectors = clean(*combine(frames))
+    if only_complete_days:
+        site, sectors = complete_days(site, sectors)
+    return site, sectors, f"{source}, {' and '.join(bands)}"
 
 
 # Helpers
 def sorted_stations(series):
-    # Sort by name length first so B_2 comes before B_10 (alphabetical order would put B_10 first).
+    # Sort by name length first so Site 2 comes before Site 10 (alphabetical order would put Site 10 first).
     return sorted(series.unique(), key=lambda s: (len(s), s))
 
 
@@ -172,33 +205,68 @@ def show(fig, where=st):
     where.plotly_chart(fig, width="stretch")
 
 
+def daily(data, **aggs):
+    """Average (or total) values for each calendar day."""
+    return data.groupby(data["Time"].dt.normalize()).agg(**aggs).reset_index()
+
+
+def day_bars(data, column, title, ylabel, color=None):
+    """One bar per day. Bars start at zero so the size of day-to-day changes is not exaggerated."""
+    fig = px.bar(data, x="Time", y=column, title=title, labels={column: ylabel, "Time": ""},
+                 color_discrete_sequence=[color] if color else None)
+    fig.update_layout(height=320)
+    return fig
+
+
+def hour_bars(data, column, title, ylabel, color=None):
+    """One bar per hour of the day, starting at zero."""
+    fig = px.bar(data, x="hour", y=column, title=title,
+                 labels={"hour": "Hour of the day (0 = midnight)", column: ylabel},
+                 color_discrete_sequence=[color] if color else None)
+    fig.update_xaxes(dtick=2)
+    fig.update_layout(height=320)
+    return fig
+
+
+def load_bands(df, labels=LOAD_LEVELS):
+    """Sort readings into equal-sized groups from least to most busy."""
+    # Rank first so repeated values (many readings share the same load) cannot make
+    # the groups uneven or break the bin edges.
+    return pd.qcut(df["load"].rank(method="first"), len(labels), labels=labels)
+
+
+def band_chart(df, column, labels, title, xlabel):
+    """Group readings into equal-sized bands and show the average energy used in each band."""
+    bands = pd.qcut(df[column].rank(method="first"), len(labels), labels=labels)
+    avg = df.groupby(bands, observed=True)["Energy"].mean()
+    fig = px.bar(x=avg.index.astype(str), y=avg.values, title=title, text_auto=".0f",
+                 labels={"x": xlabel, "y": "Average energy used"})
+    return fig
+
+
+def components_chart(df):
+    """Average radio and baseband energy for the five groups from quietest to busiest."""
+    avg = df.groupby(load_bands(df), observed=True)[["Radio", "Baseband"]].mean()
+    data = (avg.rename(columns={"Radio": "Radio units (send the signal)", "Baseband": "Baseband (processes the traffic)"})
+            .rename_axis("Group").reset_index().melt(id_vars="Group", var_name="Part", value_name="Energy"))
+    data["Group"] = data["Group"].astype(str)
+    fig = px.bar(data, x="Group", y="Energy", color="Part", barmode="stack", text_auto=".0f",
+                 title="Where the energy goes as the station gets busier",
+                 labels={"Group": "How busy the base station was", "Energy": "Average energy used"},
+                 color_discrete_map={"Radio units (send the signal)": RADIO_COLOR,
+                                     "Baseband (processes the traffic)": BASEBAND_COLOR})
+    fig.update_layout(legend=dict(orientation="h", y=-0.25, title=""))
+    return fig
+
+
 def break_gaps(data):
-    """Insert an empty point after every long gap so line charts do not join across missing days."""
+    """Insert an empty point after every long gap so a 15-minute line does not join across missing time."""
     data = data.sort_values("Time")
     jump = data["Time"].diff() > GAP
     if not jump.any():
         return data
     breaks = data.loc[jump, ["Time"]].assign(Time=lambda d: d["Time"] - pd.Timedelta("1min"))
     return pd.concat([data, breaks]).sort_values("Time")
-
-
-def time_chart(data, column, title, ylabel):
-    """A simple line chart of one value over time."""
-    fig = px.line(break_gaps(data), x="Time", y=column, title=title, labels={column: ylabel, "Time": ""})
-    fig.update_layout(height=320)
-    return fig
-
-
-def band_chart(df, column, labels, title, xlabel):
-    """Group readings into equal-sized bands (for example Very quiet to Very busy)
-    and show the average energy used in each band."""
-    # Rank first so repeated values (many readings share the same load) cannot make
-    # the bands uneven or break the bin edges.
-    bands = pd.qcut(df[column].rank(method="first"), len(labels), labels=labels)
-    avg = df.groupby(bands, observed=True)["Energy"].mean()
-    fig = px.bar(x=avg.index.astype(str), y=avg.values, title=title,
-                 labels={"x": xlabel, "y": "Average energy used"})
-    return fig
 
 
 # Model
@@ -231,6 +299,7 @@ def train_model(df):
     # Station averages come from the training data only. Using the test data here would
     # leak the answers into the model.
     station_mean = train.groupby("BS")["Energy"].mean()
+
     def encode(part):
         return part.assign(BS_avg_energy=part["BS"].map(station_mean).fillna(train["Energy"].mean()))
     train, test = encode(train), encode(test)
@@ -246,11 +315,12 @@ def train_model(df):
             "baseline": score(test["Energy"], baseline.predict(test[FEATURES]))}
 
 
-def actual_vs_predicted(data, title):
+def actual_vs_predicted(data, title, x_title=""):
     data = break_gaps(data.rename(columns={"Energy": "Actual"}))
     fig = px.line(data, x="Time", y=["Actual", "Predicted"], title=title,
-                  labels={"value": "Energy used", "Time": ""})
+                  labels={"value": "Energy used", "Time": x_title})
     fig.update_traces(line_dash="dash", selector=dict(name="Predicted"))
+    fig.update_yaxes(rangemode="tozero")
     fig.update_layout(height=380, legend=dict(orientation="h", y=-0.2, title=""))
     return fig
 
@@ -302,8 +372,8 @@ def classify_stations(hourly, margin):
     level_vote = np.select([level >= 1 + margin, level <= 1 - margin], [1, -1], default=0)
     timing_vote = np.select([timing >= 1 + margin, timing <= 1 - margin], [1, -1], default=0)
     # A label needs a lead of at least one vote. A tie, including two signs that disagree, is Unclear.
-    score = level_vote + timing_vote
-    result["Type"] = np.select([score > 0, score < 0], ["Urban-like", "Rural-like"], default="Unclear")
+    total = level_vote + timing_vote
+    result["Type"] = np.select([total > 0, total < 0], ["Urban-like", "Rural-like"], default="Unclear")
     result["Level vote"], result["Timing vote"] = level_vote, timing_vote
     result["Why"] = [reason(lv, tv, missing) for lv, tv, missing in zip(level_vote, timing_vote, timing.isna())]
     return result
@@ -313,14 +383,14 @@ def location_message(station, row):
     """Explain in plain English why one station got its label."""
     facts = []
     if row["Level vote"] > 0:
-        facts.append(f"it is busier overall than most stations (average busyness {row['Overall load']:.2f})")
+        facts.append(f"it is busier overall than most stations (on average {row['Overall load']:.1f}% of its radio capacity is in use)")
     elif row["Level vote"] < 0:
-        facts.append(f"it is quieter overall than most stations (average busyness {row['Overall load']:.2f})")
+        facts.append(f"it is quieter overall than most stations (on average {row['Overall load']:.1f}% of its radio capacity is in use)")
     day, evening = row["Daytime load"], row["Evening load"]
     if row["Timing vote"] > 0:
-        facts.append(f"it is busier during working hours ({day:.2f}) than in the evening ({evening:.2f})")
+        facts.append(f"it is busier during working hours ({day:.1f}%) than in the evening ({evening:.1f}%)")
     elif row["Timing vote"] < 0:
-        facts.append(f"it is quieter during working hours ({day:.2f}) than in the evening ({evening:.2f})")
+        facts.append(f"it is quieter during working hours ({day:.1f}%) than in the evening ({evening:.1f}%)")
 
     if row["Type"] == "Urban-like":
         text = (f"{station} looks urban-like because {' and '.join(facts)}. Town and city stations serve many "
@@ -343,7 +413,8 @@ def typical_day_chart(hourly, types, title):
     lines = {kind: hourly.loc[types.index[types["Type"] == kind]].mean()
              for kind in LOCATION_TYPES if (types["Type"] == kind).any()}
     fig = px.line(pd.DataFrame(lines).rename_axis("hour"), title=title, color_discrete_map=LOCATION_COLORS,
-                  labels={"hour": "Hour of the day (0 = midnight)", "value": "Average busyness", "variable": ""})
+                  labels={"hour": "Hour of the day (0 = midnight)", "value": "% of radio capacity in use",
+                          "variable": ""})
     fig.update_traces(line_width=3)
     # Shade the two periods that the urban or rural guess compares
     fig.add_vrect(x0=DAY_HOURS[0], x1=DAY_HOURS[-1] + 1, fillcolor="grey", opacity=0.12, line_width=0,
@@ -358,101 +429,130 @@ def day_evening_bars(rows, title):
     """Grouped bars of daytime and evening busyness. Each row of `rows` is one group of bars."""
     data = rows.rename_axis("Group").reset_index().melt(id_vars="Group", var_name="Period", value_name="Busyness")
     data["Period"] = data["Period"].map(PERIOD_NAMES)
-    fig = px.bar(data, x="Group", y="Busyness", color="Period", barmode="group", text_auto=".2f",
-                 title=title, labels={"Group": ""})
+    fig = px.bar(data, x="Group", y="Busyness", color="Period", barmode="group", text_auto=".1f",
+                 title=title, labels={"Group": "", "Busyness": "% of radio capacity in use"})
     fig.update_layout(height=380, legend=dict(orientation="h", y=-0.2, title=""))
     return fig
 
 
 # Pages
-def overview_page(df):
+def overview_page(df, sec):
     st.title("Mobile Network Energy Overview")
     st.write("This dashboard looks at how much electricity the base stations in a mobile network use, "
              "when they use it, and where energy could be saved without affecting customers.")
 
     with st.expander("What do the terms mean?"):
         st.markdown(
-            "- **Base station (site)**: a mobile mast with several sectors (antennas facing different directions). "
-            "Each site sends 4G (LTE 2100) and 5G (NR 1800).\n"
-            "- **Reading**: one measurement of one site at one 15-minute point in time, combining all its sectors.\n"
-            "- **Energy used**: the radio unit energy of all sectors plus the site's baseband energy, in the units of the dataset.\n"
-            "- **Radio unit / baseband**: the radio unit sends the signal (one per sector). The baseband processes the "
-            "traffic (one per site) and uses almost the same energy all the time.\n"
-            "- **Busyness (load)**: the share of the radio resources in use (RB utilization), averaged over 4G and 5G. "
-            "Higher means busier.\n"
-            "- **Traffic**: data downloaded plus uploaded in the reading, in the units of the dataset.\n"
-            "- **Users**: number of phones connected to the site (RRC users)."
+            "- **Base station**: a mobile mast that connects phones to the network. Each one has several "
+            "**sectors**, which are antennas facing different directions.\n"
+            "- **Reading**: one measurement of one base station, taken every 15 minutes.\n"
+            "- **Energy used**: the electricity a base station used in a reading (all its sectors together). "
+            "The file does not say which unit, so only the relative size of the numbers matters.\n"
+            "- **Radio units**: the equipment that sends and receives the signal. There is one for each sector, "
+            "and its energy changes with how much it is used.\n"
+            "- **Baseband**: the equipment that processes the traffic. There is one for each base station, and "
+            "it uses almost the same energy all the time.\n"
+            "- **Busyness**: the share of the radio capacity in use at that moment, in %. Higher means busier.\n"
+            "- **Traffic**: the amount of data sent and received. **Users**: the phones connected to the station."
         )
 
-    kpis({"Base stations": f"{df['BS'].nunique():,}", "Readings": f"{len(df):,}",
-          "Average energy per reading": f"{df['Energy'].mean():.1f}", "Average busyness": f"{df['load'].mean():.2f}",
-          "Share from radio units": f"{df['Radio'].sum() / df['Energy'].sum():.0%}"})
+    first, last = df["Time"].min(), df["Time"].max()
+    n_days = df["Time"].dt.normalize().nunique()
+    kpis({"Base stations": f"{df['BS'].nunique():,}", "Sectors": f"{sec.groupby(['BS', 'Sector']).ngroups:,}",
+          "Days of data": f"{n_days:,}", "Readings": f"{len(df):,}",
+          "Average energy per reading": f"{df['Energy'].mean():.0f}"})
+    st.caption(f"Readings run from {first:%d %b %Y} to {last:%d %b %Y}. Each reading is one base station at "
+               f"one 15-minute point in time. {ENERGY_NOTE}")
 
-    # Average energy for each hour of the day, used in the summary sentence below.
     by_hour = df.groupby("hour")["Energy"].mean()
-    st.info(f"On average the network uses the most energy around {by_hour.idxmax():02d}:00 and the least around "
-            f"{by_hour.idxmin():02d}:00. Even at its quietest hour, a base station still uses "
+    st.info(f"On average a base station uses the most energy around {by_hour.idxmax():02d}:00 and the least "
+            f"around {by_hour.idxmin():02d}:00. Even at its quietest hour it still uses "
             f"{by_hour.min() / by_hour.max():.0%} of the energy it uses at its busiest hour.")
 
-    # Not every site reports at every timestamp in this dataset, so adding the sites up would
-    # rise and fall with how many reported. The average per site is used instead.
-    network = df.groupby("Time").agg(Energy=("Energy", "mean"), Load=("load", "mean")).reset_index()
+    days = daily(df, Energy=("Energy", "mean"), Busyness=("load", "mean"))
     left, right = st.columns(2)
-    show(time_chart(network, "Energy", "Average energy used per base station", "Energy used"), left)
-    show(time_chart(network, "Load", "How busy the base stations were (average)", "Busyness"), right)
-    st.caption("Each line shows one value over time. The lines break where the data has gaps. If the two lines "
-               "barely move together, energy use is not following how busy the network is.")
+    show(day_bars(days, "Energy", "Average energy used per base station, by day", "Average energy used"), left)
+    show(day_bars(days, "Busyness", "How busy the base stations were, by day", "% of radio capacity in use",
+                  color="#2ca02c"), right)
+    st.caption("Each bar is one day. Bars start at zero, so a small change from day to day is a small change in energy.")
+
+    st.subheader("Where does the energy go?")
+    left, right = st.columns([1, 2])
+    parts = pd.Series({"Radio units": df["Radio"].sum(), "Baseband": df["Baseband"].sum()})
+    fig = px.pie(names=parts.index, values=parts.values, hole=0.5, title="Share of all energy used",
+                 color=parts.index, color_discrete_map={"Radio units": RADIO_COLOR, "Baseband": BASEBAND_COLOR})
+    show(fig, left)
+    # Compare the quietest and busiest fifth of readings to show which part changes with traffic.
+    bands = load_bands(df)
+    quiet, busy = df[bands == LOAD_LEVELS[0]], df[bands == LOAD_LEVELS[-1]]
+    radio_up = busy["Radio"].mean() / quiet["Radio"].mean() - 1
+    base_up = busy["Baseband"].mean() / quiet["Baseband"].mean() - 1
+    right.markdown(
+        f"**Radio units** are the larger part ({parts['Radio units'] / parts.sum():.0%} of the energy). "
+        f"Between the quietest fifth and the busiest fifth of readings, their energy goes from "
+        f"{quiet['Radio'].mean():.0f} to {busy['Radio'].mean():.0f} ({radio_up:+.0%}).")
+    right.markdown(
+        f"**Baseband** is the rest ({parts['Baseband'] / parts.sum():.0%}). It goes from "
+        f"{quiet['Baseband'].mean():.0f} to {busy['Baseband'].mean():.0f} ({base_up:+.0%}), "
+        f"so it is almost fixed whatever the traffic.")
+    right.info("A large fixed part is the reason energy can be saved in quiet times: the stations keep "
+               "using most of their energy even when few people are using them.")
 
     with st.expander("Preview raw data"):
         st.dataframe(df[REQUIRED + ["Radio", "Baseband"]].head(200), width="stretch")
 
 
-def patterns_page(df):
+def patterns_page(df, sec):
     st.title("Energy Patterns")
-    st.write("This page looks for patterns in when and why base stations use energy.")
+    st.write("This page looks for patterns in when and why base stations use energy. "
+             "All values are averages over every base station.")
 
-    hourly = df.groupby("hour")["Energy"].mean().reset_index()
-    fig = px.bar(hourly, x="hour", y="Energy", title="Average energy used at each hour of the day",
-                 labels={"hour": "Hour of the day (0 = midnight)", "Energy": "Average energy used"})
-    show(fig.update_xaxes(dtick=1))
-    st.caption("Taller bars mean more energy used in that hour.")
+    by_hour = df.groupby("hour").agg(Energy=("Energy", "mean"), Busyness=("load", "mean")).reset_index()
+    left, right = st.columns(2)
+    show(hour_bars(by_hour, "Energy", "Average energy used at each hour of the day", "Average energy used"), left)
+    show(hour_bars(by_hour, "Busyness", "How busy the base stations are at each hour of the day",
+                   "% of radio capacity in use", color="#2ca02c"), right)
+    st.caption("Left: energy used. Right: how busy the stations are. If the right-hand chart changes a lot "
+               "but the left-hand chart barely moves, energy use does not follow the traffic closely.")
 
     left, right = st.columns(2)
-    show(band_chart(df, "load", LOAD_LEVELS, "Do busier stations use more energy?", "How busy the station was"), left)
+    show(components_chart(df), left)
     show(band_chart(df, "Traffic", TRAFFIC_LEVELS, "Does more data traffic use more energy?",
-                    "Data traffic"), right)
-    st.caption("Readings are sorted into five equal groups and the average energy is shown for each group. "
-               "If the bars are nearly the same height, that factor makes little difference to energy use. "
-               "If energy hardly drops when a station is quiet, there is room to save energy.")
+                    "Amount of data sent and received"), right)
+    st.caption("Readings are sorted into five equal groups, from the quietest to the busiest. "
+               "Left: the blue part (radio units) grows with use, while the orange part (baseband) stays the same. "
+               "Right: the average energy for each level of data traffic.")
 
     heat = df.pivot_table(index="dow", columns="hour", values="Energy")
     heat.index = [DAYS[i] for i in heat.index]
     show(px.imshow(heat, aspect="auto", color_continuous_scale="Blues",
-                   title="Energy used by day of the week and hour of the day",
+                   title="Average energy used by day of the week and hour of the day",
                    labels=dict(x="Hour of the day", y="Day", color="Energy used")))
-    st.caption("Darker squares mean more energy. Look for patterns that repeat from day to day.")
+    st.caption("Darker squares mean more energy. Look for rows or columns that are darker than the rest.")
 
     # Correlation with energy turned into a 0 to 100% strength. The sign is dropped because the
     # chart only shows how strong the link is, and fillna(0) covers columns that never change.
     links = df[["load", "Traffic", "Users"]].corrwith(df["Energy"]).abs().fillna(0) * 100
     links = links.rename({"load": "How busy the station is", "Traffic": "Data traffic",
                           "Users": "Connected users"}).sort_values()
-    show(px.bar(x=links.values, y=links.index, orientation="h", range_x=[0, 100],
-                title="What is most closely linked to energy use?",
-                labels={"x": "Strength of link (%)", "y": ""}))
-    st.caption("A longer bar means that factor moves more closely with energy use. "
+    show(px.bar(x=links.values, y=links.index, orientation="h", range_x=[0, 100], text_auto=".0f",
+                title="What moves most closely with energy use?",
+                labels={"x": "Strength of link (0 = none, 100 = perfect)", "y": ""}))
+    st.caption("A longer bar means that factor rises and falls more closely with energy use. "
                "A strong link does not always mean it is the cause.")
 
 
-def predictions_page(df):
+def predictions_page(df, sec):
     st.title("Energy Consumption Predictions")
-    st.write("A computer model learns from the first 80% of the data, then predicts energy use for the "
+    st.write("A computer model learns from the first 80% of the readings, then predicts energy use for the "
              "remaining 20%, which it has not seen. Comparing its predictions with what really happened "
              "shows how far the predictions can be trusted.")
     res = train_model(df)
     test, model, baseline = res["test"], res["model"], res["baseline"]
     st.caption(f"Trained on {res['n_train']:,} readings and tested on {len(test):,} readings "
-               f"from {pd.Timestamp(res['split_time']):%d %b %H:%M} onward.")
+               f"from {pd.Timestamp(res['split_time']):%d %b %H:%M} to {test['Time'].max():%d %b %H:%M}. "
+               f"The model uses how busy the station is, its traffic and users, the time of day, the day of "
+               f"the week and which station it is.")
 
     # Show the error as a share of a typical reading so it makes sense without knowing the units.
     st.info(f"On average, a prediction is off by {model['MAE']:.1f} energy units, "
@@ -469,12 +569,29 @@ def predictions_page(df):
              help="How much of the ups and downs in energy use the model explains. 100% is perfect, 0% is no better than guessing the average.")
     st.caption("The simple guess always predicts the average energy use. A useful model should beat it clearly.")
 
-    network = test.groupby("Time")[["Energy", "Predicted"]].mean().reset_index()
-    show(actual_vs_predicted(network, "Average energy per base station: real vs predicted"))
-    st.caption("The closer the dashed line follows the solid line, the better the predictions.")
+    # Daily averages are easy to read. The scatter shows every kind of reading, not just averages.
+    by_day = daily(test, Actual=("Energy", "mean"), Predicted=("Predicted", "mean"))
+    left, right = st.columns(2)
+    fig = px.line(by_day, x="Time", y=["Actual", "Predicted"], markers=True,
+                  title="Average energy per base station, by day: real vs predicted",
+                  labels={"value": "Average energy used", "Time": ""})
+    fig.update_yaxes(rangemode="tozero")
+    fig.update_layout(height=380, legend=dict(orientation="h", y=-0.2, title=""))
+    show(fig, left)
+    sample = test.sample(min(3000, len(test)), random_state=0)
+    low, high = float(sample["Energy"].min()), float(sample["Energy"].max())
+    fig = px.scatter(sample, x="Energy", y="Predicted", opacity=0.35,
+                     title="Every reading: real vs predicted energy",
+                     labels={"Energy": "Real energy used", "Predicted": "Predicted energy used"})
+    fig.add_shape(type="line", x0=low, y0=low, x1=high, y1=high, line=dict(color="red", dash="dash"))
+    fig.update_layout(height=380)
+    show(fig, right)
+    st.caption("Left: the closer the two lines, the better. Right: each dot is one reading (a sample of up to "
+               "3,000). Dots close to the red line are good predictions.")
 
     station = st.selectbox("Choose a base station", sorted_stations(test["BS"]))
-    show(actual_vs_predicted(test[test["BS"] == station], f"{station}: real vs predicted energy used"))
+    recent = test[(test["BS"] == station) & (test["Time"] >= test["Time"].max() - pd.Timedelta("3D"))]
+    show(actual_vs_predicted(recent, f"{station}: real vs predicted energy used (last 3 days of the test)"))
 
     # Percentage error for each reading. Zero values become NaN to avoid dividing by zero.
     pct_error = (test["Predicted"] - test["Energy"]).abs() / test["Energy"].abs().replace(0, np.nan)
@@ -484,7 +601,7 @@ def predictions_page(df):
              .sort_values(ascending=False).head(10).round(2).rename("Average miss"))
 
     left, right = st.columns(2)
-    show(px.bar(x=within.index, y=within.values, range_y=[0, 100],
+    show(px.bar(x=within.index, y=within.values, range_y=[0, 100], text_auto=".0f",
                 title="How close were the predictions?",
                 labels={"x": "", "y": "Share of predictions (%)"}), left)
     left.caption("For example, the 'Within 10%' bar is the share of predictions that were no more than "
@@ -493,81 +610,120 @@ def predictions_page(df):
     right.dataframe(worst.rename_axis("Base station"), width="stretch")
 
 
-def saving_page(df):
+def saving_page(df, sec):
     st.title("Energy-Saving Opportunities")
-    st.write("Base stations use a lot of energy even when few people are using the network. This page finds "
-             "quiet moments where a station could be switched to a power-saving mode, and estimates how much "
-             "energy that might save.")
-    st.caption("A saving opportunity is a quiet reading. This dataset does not record whether a power-saving "
-               "mode was already on, so every quiet reading counts. The saving percentage is an assumption "
-               "you can adjust, not a measured value.")
+    st.write("A sector's radio unit keeps using energy even when almost nobody is using it. This page finds the "
+             "quiet moments of each sector, where its radio unit could be switched to a power-saving mode, and "
+             "estimates how much energy that might save.")
+    st.caption("A saving opportunity is a quiet reading of one sector. This dataset does not record whether a "
+               "power-saving mode was already on, so every quiet reading counts. Only radio unit energy is "
+               "counted as saved, because the baseband is shared by the whole station. The saving percentage "
+               "is an assumption you can adjust, not a measured value.")
 
     left, right = st.columns(2)
-    percentile = left.slider("What counts as quiet? (the quietest % of readings)", 5, 50, 25)
-    saving_pct = right.slider("Energy saved if a quiet station uses power-saving mode (%)", 5, 50, 20)
+    percentile = left.slider("What counts as quiet? (the quietest % of sector readings)", 5, 50, 25)
+    saving_pct = right.slider("Radio energy saved when a quiet sector uses power-saving mode (%)", 5, 50, 20)
 
     # 'Quiet' is defined as a percentile of load, so the threshold adapts to whatever data is loaded.
-    threshold = df["load"].quantile(percentile / 100)
-    low = df["load"] <= threshold
-    # An opportunity is a quiet reading. The dataset has no power-saving mode column, so
-    # readings that already saved energy cannot be left out.
-    candidates = df[low]
-    # The saving is an assumption: the chosen percentage of the energy used in those readings.
-    estimated = candidates["Energy"].sum() * saving_pct / 100
+    threshold = sec["load"].quantile(percentile / 100)
+    low = sec["load"] <= threshold
+    candidates = sec[low]
+    # The saving is an assumption: the chosen percentage of the radio energy used in those readings.
+    estimated = candidates["Radio"].sum() * saving_pct / 100
 
-    kpis({"Quiet means busyness below": f"{threshold:.3f}", "Readings counted as quiet": f"{low.mean():.1%}",
-          "Saving opportunities": f"{len(candidates):,}",
-          "Estimated energy saved": f"{estimated:,.0f} ({estimated / df['Energy'].sum():.1%} of total)"})
+    kpis({"Quiet means radio capacity in use below": f"{threshold:.1f}%",
+          "Quiet sector readings": f"{len(candidates):,}",
+          "Estimated energy saved": f"{estimated:,.0f}",
+          "Share of all energy used": f"{estimated / df['Energy'].sum():.1%}"})
 
-    # Compare quiet readings with the rest to show how little energy drops when stations are quiet.
-    quiet, other = df[low]["Energy"].mean(), df[~low]["Energy"].mean()
+    # Compare quiet readings with the rest to show how little radio energy drops when sectors are quiet.
+    quiet, other = sec[low]["Radio"].mean(), sec[~low]["Radio"].mean()
     # Guard against dividing by zero (or an empty comparison group).
     if other > 0:
-        st.info(f"In quiet periods a base station still uses {quiet / other:.0%} of the energy it uses "
+        st.info(f"When a sector is quiet its radio unit still uses {quiet / other:.0%} of the energy it uses "
                 f"at other times, even though it is carrying much less traffic.")
 
-    # Reindex so hours with no opportunities still appear as empty bars.
-    by_hour = candidates.groupby("hour").size().reindex(range(24), fill_value=0)
+    # Share of readings that are quiet in each hour, so hours with fewer readings are not under-counted.
+    by_hour = low.groupby(sec["hour"]).mean().reindex(range(24), fill_value=0) * 100
     left, right = st.columns(2)
-    show(px.bar(x=by_hour.index, y=by_hour.values, title="When do the saving opportunities happen?",
-                labels={"x": "Hour of the day (0 = midnight)", "y": "Number of opportunities"}), left)
-    show(px.bar(x=["Quiet periods", "Other periods"], y=[quiet, other],
-                title="Average energy used: quiet vs other periods",
-                labels={"x": "", "y": "Average energy used"}), right)
-    st.caption("The left chart shows the times of day when stations are quiet enough to save energy. "
-               "The right chart shows how much energy is still used when quiet.")
+    fig = px.bar(x=by_hour.index, y=by_hour.values, title="When are sectors quiet?",
+                 labels={"x": "Hour of the day (0 = midnight)", "y": "Share of readings that are quiet (%)"})
+    fig.update_xaxes(dtick=2)
+    show(fig, left)
+    show(px.bar(x=["Quiet periods", "Other periods"], y=[quiet, other], text_auto=".0f",
+                title="Average radio unit energy: quiet vs other periods",
+                labels={"x": "", "y": "Average radio unit energy"}), right)
+    st.caption("Left: the times of day when sectors are most often quiet, which is when power-saving would help "
+               "most. Right: the radio energy that is still used when quiet. Bars start at zero.")
 
-    # One row per station, ranked by estimated saving. Only the top 20 are shown here; the
-    # CSV download below contains every opportunity.
-    top = (candidates.groupby("BS")
-           .agg(**{"Saving opportunities": ("Energy", "size"), "Average energy": ("Energy", "mean"),
-                   "Average busyness": ("load", "mean"), "Energy in these readings": ("Energy", "sum")})
-           .assign(**{"Estimated saving": lambda t: t["Energy in these readings"] * saving_pct / 100})
-           .sort_values("Estimated saving", ascending=False).head(20).round(2)
-           .rename_axis("Base station"))
-    st.subheader("Top 20 base stations by estimated saving")
-    st.dataframe(top, width="stretch")
-    st.download_button("Download full list of saving opportunities (CSV)", candidates[REQUIRED].to_csv(index=False),
+    # One row per sector, ranked by estimated saving.
+    top = (candidates.groupby(["BS", "Sector"])["Radio"].sum().mul(saving_pct / 100)
+           .sort_values(ascending=False).head(10).iloc[::-1].reset_index())
+    top["Label"] = top["BS"] + ", sector " + top["Sector"].astype(int).astype(str)
+    show(px.bar(top, x="Radio", y="Label", orientation="h", text_auto=".0f",
+                title="The 10 sectors with the largest estimated saving",
+                labels={"Radio": "Estimated energy saved", "Label": ""}))
+    st.download_button("Download full list of quiet sector readings (CSV)",
+                       candidates[["Time", "BS", "Sector", "Radio", "load", "Traffic", "Users"]].to_csv(index=False),
                        "saving_candidates.csv", "text/csv")
 
 
-def explorer_page(df):
+def explorer_page(df, sec):
     st.title("Base Station Explorer")
-    st.write("Pick one base station to see how much energy it uses and how busy it is over time.")
+    st.write("Pick one base station to see how much energy it uses, how busy it is, and how that compares "
+             "with the other base stations.")
     station = st.selectbox("Choose a base station", sorted_stations(df["BS"]))
-    one = df[df["BS"] == station]
-    kpis({"Average energy": f"{one['Energy'].mean():.1f}", "Average busyness": f"{one['load'].mean():.2f}",
-          "Average data traffic": f"{one['Traffic'].mean():,.0f}",
-          "Readings with no traffic": f"{(one['Traffic'] == 0).sum():,}"})
+    one, one_sec = df[df["BS"] == station], sec[sec["BS"] == station]
+    kpis({"Average energy per reading": f"{one['Energy'].mean():.0f}",
+          "Average busyness": f"{one['load'].mean():.1f}%",
+          "Sectors": f"{one_sec['Sector'].nunique():,}",
+          "Share from radio units": f"{one['Radio'].sum() / one['Energy'].sum():.0%}"})
 
+    days = daily(one, Energy=("Energy", "mean"), Busyness=("load", "mean"))
     left, right = st.columns(2)
-    show(time_chart(one, "Energy", f"{station}: energy used", "Energy used"), left)
-    show(time_chart(one, "load", f"{station}: how busy it was", "Busyness"), right)
+    show(day_bars(days, "Energy", f"{station}: average energy used, by day", "Average energy used"), left)
+    show(day_bars(days, "Busyness", f"{station}: how busy it was, by day", "% of radio capacity in use",
+                  color="#2ca02c"), right)
 
-    st.subheader("Is this base station urban or rural?")
+    # A typical day for this station next to the average of all stations.
+    mine = one.groupby("hour")["Energy"].mean()
+    everyone = df.groupby("hour")["Energy"].mean()
+    fig = px.line(pd.DataFrame({station: mine, "Average of all base stations": everyone}).rename_axis("hour"),
+                  title=f"A typical day: {station} compared with the average base station",
+                  labels={"hour": "Hour of the day (0 = midnight)", "value": "Average energy used", "variable": ""})
+    fig.update_yaxes(rangemode="tozero")
+    fig.update_layout(height=360, legend=dict(orientation="h", y=-0.25))
+    show(fig)
+
+    st.subheader("Sectors of this base station")
+    by_sector = one_sec.groupby("Sector").agg(Radio=("Radio", "mean"), Busyness=("load", "mean")).reset_index()
+    by_sector["Sector"] = "Sector " + by_sector["Sector"].astype(int).astype(str)
+    left, right = st.columns(2)
+    show(px.bar(by_sector, x="Sector", y="Radio", text_auto=".0f", title="Average radio unit energy of each sector",
+                labels={"Radio": "Average radio unit energy", "Sector": ""}), left)
+    show(px.bar(by_sector, x="Sector", y="Busyness", text_auto=".1f", title="How busy each sector is",
+                labels={"Busyness": "% of radio capacity in use", "Sector": ""},
+                color_discrete_sequence=["#2ca02c"]), right)
+    st.caption("A station has one radio unit for each sector. Sectors that face busy areas use more energy "
+               "and carry more traffic. The baseband is shared by the whole station and is not shown here.")
+
+    st.subheader("How does this compare with other base stations?")
+    ranking = df.groupby("BS")["Energy"].mean().sort_values(ascending=False).reset_index()
+    ranking["Group"] = np.where(ranking["BS"] == station, "Selected base station", "Other base stations")
+    fig = px.bar(ranking, x="BS", y="Energy", color="Group", title="Average energy used by every base station",
+                 category_orders={"BS": list(ranking["BS"])},
+                 color_discrete_map={"Selected base station": "#d62728", "Other base stations": "#9ecae1"},
+                 labels={"BS": "", "Energy": "Average energy used"})
+    fig.update_layout(legend=dict(orientation="h", y=-0.3, title=""))
+    show(fig)
+    st.caption("Base stations are sorted from the highest to the lowest energy use. The red bar is the one you chose.")
+
+
+def site_type_page(df, sec):
+    st.title("Urban or Rural Guess")
+    station = st.selectbox("Choose a base station", sorted_stations(df["BS"]))
     st.write("The dataset does not say where each base station is, but how busy it is, and when, gives a clue. "
-             "The daily comparison uses "
-             f"{DAY_HOURS[0]:02d}:00 to {DAY_HOURS[-1] + 1:02d}:00 as the day and "
+             f"The daily comparison uses {DAY_HOURS[0]:02d}:00 to {DAY_HOURS[-1] + 1:02d}:00 as the day and "
              f"{EVENING_HOURS[0]:02d}:00 to {EVENING_HOURS[-1] + 1:02d}:00 as the evening.")
     with st.expander("Why would urban and rural stations look different?"):
         st.markdown(
@@ -605,34 +761,21 @@ def explorer_page(df):
     counts = types["Type"].value_counts()
     kpis({label: f"{counts.get(label, 0):,} ({counts.get(label, 0) / len(types):.0%})" for label in LOCATION_TYPES})
 
-    # A concrete example of the difference, using 11:00
-    at_11 = hourly[11].groupby(types["Type"]).mean()
-    if "Urban-like" in at_11.index and "Rural-like" in at_11.index:
-        st.info(f"At 11:00 the average urban-like station has a busyness of {at_11['Urban-like']:.2f}, "
-                f"compared with {at_11['Rural-like']:.2f} for the average rural-like station.")
-
     left, right = st.columns(2)
     show(typical_day_chart(hourly, types, "When is each type of station busiest?"), left)
     show(day_evening_bars(by_type, "Average busyness by day and in the evening"), right)
     st.caption("Left: the average busyness of each type through the day. Right: the average busyness in the "
-               "daytime and in the evening. Urban-like stations should sit higher overall, while rural-like "
-               "stations are quieter and are busiest in the evening.")
-    st.caption(f"A sign only counts if it is at least {margin:.0%} away from normal. Stations with no clear lead "
-               f"are labelled Unclear.")
+               "daytime and in the evening. Stations with no clear lead are labelled Unclear, and a sign only "
+               f"counts if it is at least {margin:.0%} away from normal.")
 
     show_type = st.radio("Show base stations that are", ["All"] + LOCATION_TYPES, horizontal=True)
     table = types if show_type == "All" else types[types["Type"] == show_type]
     table = table.loc[sorted_stations(pd.Series(table.index))]
-    st.dataframe(table[["Type", "Overall load", "Daytime load", "Evening load", "Overall vs typical",
-                        "Daytime vs evening", "Why"]].round(2).rename_axis("Base station"), width="stretch")
-
-    ranking = df.groupby("BS")["Energy"].mean().sort_values(ascending=False)
-    st.subheader("How does this compare with other base stations?")
-    left, right = st.columns(2)
-    show(px.bar(ranking.head(15), title="Base stations that use the most energy",
-                labels={"value": "Average energy used", "BS": "Base station"}), left)
-    show(px.bar(ranking.tail(15), title="Base stations that use the least energy",
-                labels={"value": "Average energy used", "BS": "Base station"}), right)
+    table = table.rename(columns={"Overall load": "Overall busyness (%)", "Daytime load": "Daytime busyness (%)",
+                                  "Evening load": "Evening busyness (%)"})
+    st.dataframe(table[["Type", "Overall busyness (%)", "Daytime busyness (%)", "Evening busyness (%)",
+                        "Overall vs typical", "Daytime vs evening", "Why"]].round(2).rename_axis("Base station"),
+                 width="stretch")
 
 
 # App
@@ -643,27 +786,32 @@ PAGES = {
     "Predictions": predictions_page,
     "Saving opportunities": saving_page,
     "Base station explorer": explorer_page,
+    "Urban or rural guess": site_type_page,
 }
 
 
 def main():
     st.sidebar.title("Energy Dashboard")
-    files = st.sidebar.file_uploader("Load a dataset (CSV)", type="csv",
-                                     accept_multiple_files=True,
-                                     help="The Dataset_01 band files (LTE 2100 and NR 1800). Both together give the full picture; one alone also works")
+    files = st.sidebar.file_uploader("Load a different dataset (optional)", type="csv", accept_multiple_files=True,
+                                     help="By default the 5G file (Dataset_01_NR_1800.csv) is loaded from the data "
+                                          "folder. Upload one or both band files (4G and 5G) to use them instead.")
+    only_complete = st.sidebar.checkbox("Only use complete days", value=True,
+                                        help="Some days in Dataset_01 have only a few base stations reporting, and the "
+                                             "first and last days are partial. Averages over those days would "
+                                             "depend on which stations happened to report, so they are left out.")
     # Show a readable message if the file has the wrong columns or format, instead of a traceback.
     try:
-        df, source = load_data(tuple((f.name, f.getvalue()) for f in files) or None)
+        df, sec, source = load_data(tuple((f.name, f.getvalue()) for f in files) or None, only_complete)
     except Exception as err:
         st.error(f"Could not load data: {err}")
         st.stop()
 
     st.sidebar.success(f"Source: {source}")
-
     page = st.sidebar.radio("Page", list(PAGES))
-    st.sidebar.caption(f"{len(df):,} readings, {df['BS'].nunique():,} base stations")
+    st.sidebar.caption(f"{len(df):,} readings, {df['BS'].nunique():,} base stations, "
+                       f"{df['Time'].dt.normalize().nunique():,} days")
     st.sidebar.caption(f"{df['Time'].min():%d %b %Y %H:%M} to {df['Time'].max():%d %b %Y %H:%M}")
-    PAGES[page](df)
+    PAGES[page](df, sec)
 
 
 main()
