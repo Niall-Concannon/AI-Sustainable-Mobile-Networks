@@ -15,7 +15,7 @@ How the columns are built:
   Traffic  = downlink + uplink data volume
   Users    = connected users (RRC users)
 """
-from io import BytesIO
+from io import BytesIO, StringIO
 from functools import reduce
 from pathlib import Path
 
@@ -163,6 +163,7 @@ def default_files():
         if not folder.exists():
             continue
         found = sorted(folder.rglob("*.csv")) if folder.name == "data" else sorted(folder.glob("*.csv"))
+        found = [p for p in found if not looks_like_weather(p)]
         nr = [p for p in found if DEFAULT_BAND_TAG in p.stem.lower().split("_")]
         chosen = nr or found
         if chosen:
@@ -778,6 +779,436 @@ def site_type_page(df, sec):
                  width="stretch")
 
 
+# Weather
+# Names used in the Open-Meteo file and the shorter names used in the app.
+WEATHER_COLUMNS = {"temperature_2m (°C)": "Temperature (°C)", "precipitation (mm)": "Rain (mm)",
+                   "cloud_cover (%)": "Cloud cover (%)", "wind_speed_10m (km/h)": "Wind speed (km/h)",
+                   "relative_humidity_2m (%)": "Humidity (%)"}
+FACTORS = list(WEATHER_COLUMNS.values())
+RAIN, CLOUD = "Rain (mm)", "Cloud cover (%)"
+# The kinds of usage that can be compared with the weather, and the column behind each.
+USAGE_MEASURES = {"Busyness (% of radio capacity in use)": "load", "Data traffic": "Traffic",
+                  "Connected users": "Users", "Energy used": "Energy"}
+STRENGTH_WORDS = [(0.1, "negligible"), (0.3, "weak"), (0.5, "moderate"), (1.01, "strong")]
+ALL_PERIODS = "All periods together"
+# Weather files state their own time zone. They are all converted to the local time of the
+# weather location, which is the clock the usage data follows (see the notes on the page).
+LOCAL_TZ = "Europe/Bratislava"
+# An hour is only used if at least this share of its expected readings is present.
+MIN_COVERAGE = 0.75
+MIN_HOURS_PER_DAY = 12
+
+
+def parse_weather(content):
+    """Read an Open-Meteo CSV and return hourly weather in local time.
+
+    The file starts with a few lines about the location (including its UTC offset), then the
+    hourly table. Files can use different time zones (for example one in GMT and another in
+    GMT+1), so every file is converted to UTC using its own offset and then to local time.
+    """
+    lines = content.decode("utf-8-sig").splitlines()
+    start = next((i for i, line in enumerate(lines) if line.lower().startswith("time")), None)
+    if start is None:
+        raise ValueError("no 'time' column found, so this does not look like an Open-Meteo weather file")
+    offset = 0
+    if start >= 2 and "utc_offset_seconds" in lines[0]:
+        offset = int(pd.read_csv(StringIO("\n".join(lines[:2])))["utc_offset_seconds"].iloc[0])
+    weather = pd.read_csv(StringIO("\n".join(lines[start:]))).rename(columns={"time": "Time", **WEATHER_COLUMNS})
+    missing = [name for name in FACTORS if name not in weather.columns]
+    if missing:
+        raise ValueError(f"missing weather columns: {', '.join(missing)}")
+    weather["Time"] = pd.to_datetime(weather["Time"], errors="coerce")
+    for name in FACTORS:
+        weather[name] = pd.to_numeric(weather[name], errors="coerce")
+    weather = weather[["Time"] + FACTORS].dropna()
+    utc = (weather["Time"] - pd.Timedelta(seconds=offset)).dt.tz_localize("UTC")
+    weather["Time"] = utc.dt.tz_convert(LOCAL_TZ).dt.tz_localize(None)
+    return weather
+
+
+def looks_like_weather(path):
+    """True for Open-Meteo files, recognised by their name or by the first lines of the file."""
+    if "open-meteo" in path.name.lower() or "weather" in path.name.lower():
+        return True
+    try:
+        head = path.read_bytes()[:400].decode("utf-8-sig", errors="ignore")
+    except OSError:
+        return False
+    return "utc_offset_seconds" in head or "temperature_2m" in head
+
+
+def default_weather_files():
+    """Every weather file in the data folder (one file per period, for example March.csv)."""
+    for folder in DATA_DIRS:
+        if folder.exists():
+            found = sorted(p for p in folder.glob("*.csv") if looks_like_weather(p))
+            if found:
+                return [(p.name, p.read_bytes()) for p in found]
+    return []
+
+
+@st.cache_data(show_spinner="Loading weather...")
+def load_weather(uploaded):
+    files = uploaded or default_weather_files()
+    if not files:
+        raise ValueError("No weather files found. Put the Open-Meteo CSV files in the 'data' folder next to "
+                         "app.py, or upload them on this page.")
+    parts = []
+    for name, content in files:
+        try:
+            parts.append(parse_weather(content))
+        except ValueError as err:
+            raise ValueError(f"{name}: {err}")
+    # If two files overlap, keep one row per hour.
+    return pd.concat(parts).drop_duplicates("Time").sort_values("Time").reset_index(drop=True)
+
+
+def common_stations(df, weather):
+    """Base stations that have usage data in every period covered by the weather files."""
+    rows = df[df["Time"].dt.floor("h").isin(weather["Time"])]
+    per_period = list(rows.groupby(rows["Time"].dt.to_period("M"))["BS"].agg(set))
+    return sorted(set.intersection(*per_period), key=lambda s: (len(s), s)) if per_period else []
+
+
+def hourly_usage(df, weather, stations=None):
+    """One row per hour: the average of each usage measure over the base stations, with that hour's weather."""
+    rows = df if stations is None else df[df["BS"].isin(stations)]
+    rows = rows.assign(Time=rows["Time"].dt.floor("h"))
+    hourly = (rows.groupby("Time").agg(load=("load", "mean"), Traffic=("Traffic", "mean"), Users=("Users", "mean"),
+                                       Energy=("Energy", "mean"), readings=("BS", "size")).reset_index())
+    both = hourly.merge(weather, on="Time")   # only hours that exist in both datasets are compared
+    # Every base station is read four times an hour. Hours with many missing readings are left out,
+    # because their average would be less reliable.
+    both["Period"] = both["Time"].dt.strftime("%B %Y")
+    stations_per_period = rows.groupby(rows["Time"].dt.strftime("%B %Y"))["BS"].nunique()
+    expected = both["Period"].map(stations_per_period) * 4
+    both = both[both["readings"] >= MIN_COVERAGE * expected].copy()
+    both["hour"] = both["Time"].dt.hour
+    both["weekend"] = both["Time"].dt.dayofweek >= 5
+    both["day"] = both["Time"].dt.normalize()
+    # The test compares hours within the same day, so a day needs enough hours to say anything.
+    both = both[both.groupby("day")["Time"].transform("size") >= MIN_HOURS_PER_DAY]
+    return both.reset_index(drop=True)
+
+
+def residuals(values, design):
+    """What is left of `values` after the part explained by the columns of `design` is removed."""
+    beta = np.linalg.lstsq(design, np.asarray(values, dtype=float), rcond=None)[0]
+    return np.asarray(values, dtype=float) - design @ beta
+
+
+def remove_daily_rhythm(both, measure):
+    """Usage and weather with each day's own level and the normal time-of-day pattern taken out.
+
+    Usage swings with the time of day (and weekday or weekend), and so does the weather
+    (afternoons are warmer than nights). Slower things also move both: the season, usage growing
+    over the weeks, holidays, and which base stations report. Comparing raw numbers would mostly
+    show these, not the weather. So the test only uses differences *within each day*:
+      usage   = % above or below what is normal for that hour, after removing the day's own level
+                and the shared weekday/weekend hour-by-hour pattern
+      weather = how much warmer, wetter and so on than the day's own level and the usual hourly pattern
+    Anything that is the same for a whole day, or changes slowly over days, cannot be mistaken for weather.
+    """
+    both = both[both[measure] > 0].reset_index(drop=True)
+    day = pd.get_dummies(both["day"]).astype(float).to_numpy()
+    hour_week = pd.get_dummies(both["hour"].astype(str) + both["weekend"].astype(str), drop_first=True).astype(float).to_numpy()
+    hour_only = pd.get_dummies(both["hour"], drop_first=True).astype(float).to_numpy()
+
+    out = both[["Time", "day", "hour", "Period"]].copy()
+    # Usage is multiplicative (a busy hour is busy by a percentage), so the pattern is removed on a log scale.
+    out["Usage vs normal (%)"] = (np.exp(residuals(np.log(both[measure]), np.hstack([day, hour_week]))) - 1) * 100
+    for name in FACTORS:
+        out[name] = residuals(both[name], np.hstack([day, hour_only]))
+        out[f"raw {name}"] = both[name]
+    out[f"raw {measure}"] = both[measure]
+    return out
+
+
+def safe_corr(a, b):
+    """Correlation that returns 0 instead of an error when one side never changes."""
+    if np.std(a) == 0 or np.std(b) == 0:
+        return 0.0
+    return float(np.corrcoef(a, b)[0, 1])
+
+
+def corr_with_range(x, y, days, n_resamples=2000, seed=0):
+    """Correlation of x and y, plus a 99% range found by resampling whole days.
+
+    Hours next to each other are alike (a rainy hour is usually followed by another), so the
+    hours are not independent. Resampling whole days with replacement respects that and gives a
+    more honest range than the usual formula. If the range includes 0, the link could be chance.
+    The range is 99% (stricter than the usual 95%) because five weather factors are tested at once,
+    which makes a lucky result more likely.
+    """
+    r = safe_corr(x, y)
+    rng = np.random.default_rng(seed)
+    groups = [np.where(days == d)[0] for d in np.unique(days)]
+    draws = []
+    for _ in range(n_resamples):
+        pick = rng.integers(0, len(groups), len(groups))
+        idx = np.concatenate([groups[i] for i in pick])
+        draws.append(safe_corr(x[idx], y[idx]))
+    low, high = np.percentile(draws, [0.5, 99.5])
+    return r, float(low), float(high)
+
+
+def strength(r):
+    return next(word for limit, word in STRENGTH_WORDS if abs(r) < limit)
+
+
+def swing_text(size, factor):
+    """A typical swing with its unit, for example '4.2 °C' or '13.1%'."""
+    unit = factor.split("(")[-1].rstrip(")")
+    return f"{size:.1f}{unit}" if unit == "%" else f"{size:.1f} {unit}"
+
+
+@st.cache_data(show_spinner="Testing the weather effect...")
+def weather_analysis(both, measure):
+    """Link between each weather factor and usage, for all periods together and for each period alone.
+
+    Returns the results table and the adjusted hourly data. The adjustment is done once on all
+    the data, and the periods are then looked at separately, so they are all measured the same way.
+    """
+    adjusted = remove_daily_rhythm(both, measure)
+    raw_usage = adjusted[f"raw {measure}"].to_numpy()
+    scopes = {ALL_PERIODS: np.ones(len(adjusted), dtype=bool)}
+    for period in adjusted["Period"].unique():
+        scopes[period] = (adjusted["Period"] == period).to_numpy()
+    rows = []
+    for scope, mask in scopes.items():
+        part = adjusted[mask]
+        days = part["day"].to_numpy()
+        for name in FACTORS:
+            raw = corr_with_range(part[f"raw {name}"].to_numpy(), raw_usage[mask], days)
+            adj = corr_with_range(part[name].to_numpy(), part["Usage vs normal (%)"].to_numpy(), days)
+            # A link counts as clear only if the range excludes 0 and it is not negligible.
+            clear = (adj[1] > 0 or adj[2] < 0) and abs(adj[0]) >= 0.1
+            # Effect size in plain terms: how much usage changes (in %) when the weather factor is
+            # one typical step (one standard deviation) away from its normal.
+            swing = float(part[name].std())
+            slope = float(np.polyfit(part[name], part["Usage vs normal (%)"], 1)[0]) if swing > 0 else 0.0
+            rows.append({"Scope": scope, "Factor": name, "Raw r": raw[0], "Raw low": raw[1], "Raw high": raw[2],
+                         "r": adj[0], "Low": adj[1], "High": adj[2], "Clear": clear,
+                         "Swing": swing, "Effect": slope * swing, "Hours": int(mask.sum()),
+                         "Days": int(part["day"].nunique())})
+    return pd.DataFrame(rows), adjusted
+
+
+def weather_groups(adjusted, factor):
+    """Sort hours into easy-to-read weather groups. Returns (labels, order from low to high, axis title)."""
+    if factor == RAIN:
+        values = adjusted[f"raw {factor}"]
+        labels = pd.Series("Dry (no rain)", index=values.index)
+        wet = values > 0
+        order = ["Dry (no rain)"]
+        if wet.sum() >= 20:
+            middle = values[wet].median()
+            light, heavy = f"Light rain (up to {middle:.1f} mm)", f"Heavier rain (over {middle:.1f} mm)"
+            labels[wet & (values <= middle)], labels[wet & (values > middle)] = light, heavy
+            order += [light, heavy]
+        else:
+            labels[wet] = "Rain"
+            order += ["Rain"]
+        return labels, order, "Rain in that hour"
+    if factor == CLOUD:
+        # Cloud cover sits at 100% for many hours, so equal-sized groups would not work here.
+        order = ["Clear (under 25%)", "Partly cloudy (25 to 75%)", "Overcast (over 75%)"]
+        values = adjusted[f"raw {factor}"]
+        return pd.cut(values, [-1, 25, 75, 101], labels=order).astype(str), order, "Cloud cover in that hour"
+    # Five equal-sized groups of how much the weather differed from usual for that period and hour.
+    unit = factor.split("(")[-1].rstrip(")")
+    values = adjusted[factor]
+    group = pd.qcut(values.rank(method="first"), 5, labels=False)
+    ranges = values.groupby(group).agg(["min", "max"])
+    names = {k: f"{row['min']:+.0f} to {row['max']:+.0f}" for k, row in ranges.iterrows()}
+    return group.map(names), [names[k] for k in sorted(names)], f"{factor.split(' (')[0]}: difference from usual for that period and hour ({unit})"
+
+
+def weather_page(df, sec):
+    st.title("Weather Effects")
+    st.write("Does the weather change how much people use the mobile network? This page compares the "
+             "hourly weather with the hourly usage of the base stations, using the three periods that have "
+             "weather data: March, September and October 2023.")
+    with st.expander("How is this tested?"):
+        st.markdown(
+            "- **The problem**: usage rises and falls with the clock (quiet at night, busy in the day), and "
+            "temperature does too. The three periods also differ in season and in how many base stations "
+            "report (March and September have 5, October has 24). Comparing raw numbers would mostly show "
+            "the time of day and the season, not the weather.\n"
+            "- **The fix**: for every hour, usage is expressed as how far it is above or below normal for "
+            "that hour of the day (weekdays and weekends separately), after taking out each period's own "
+            "level. Each weather factor is expressed the same way, as warmer or wetter than usual *for that "
+            "period and hour*. By default only base stations that have data in all three periods are used, "
+            "so every period is measured on the same stations.\n"
+            "- **The test**: the link between the two is measured with a correlation (**r**), where 0 means no "
+            "link, +1 means they rise together and -1 means one rises when the other falls. The range shown "
+            "around it is found by repeating the test on random re-draws of the days. It is a 99% range, "
+            "stricter than usual because five factors are tested at once and one could look clear by luck. If the "
+            "range includes 0, the link cannot be told apart from chance.\n"
+            "- **Checking it holds up**: the same test is also run on each period separately. A real effect "
+            "should point the same way in most of them.")
+
+    uploaded = st.file_uploader("Use different weather files (optional)", type="csv", accept_multiple_files=True,
+                                help="Open-Meteo hourly CSV files with temperature, precipitation, cloud cover, wind "
+                                     "speed and relative humidity. By default the files in the data folder are used.")
+    try:
+        weather = load_weather(tuple((f.name, f.getvalue()) for f in uploaded or []) or None)
+    except Exception as err:
+        st.error(f"Could not load the weather data: {err}")
+        return
+
+    # This page always uses every day that has weather data, whatever the sidebar setting says,
+    # because the weather files cover days that the "complete days" filter removes.
+    full, _, _ = load_data(st.session_state.get("network_files"), False)
+    common = common_stations(full, weather)
+    left, right = st.columns(2)
+    choices = [f"Same {len(common)} base stations in every period (fairest)", "All base stations available"]
+    stations_choice = left.radio("Which base stations?", choices if common else choices[1:], horizontal=True,
+                                 help="March and September only have 5 base stations, October has 24. Using the "
+                                      "same stations in every period makes the periods directly comparable.")
+    measure_name = right.selectbox("Which kind of usage should be compared with the weather?", list(USAGE_MEASURES))
+    measure = USAGE_MEASURES[measure_name]
+
+    both = hourly_usage(full, weather, common if stations_choice == choices[0] else None)
+    if both["day"].nunique() < 7:
+        st.warning("Fewer than 7 days overlap between the usage data and the weather data, which is too little "
+                   "to test reliably. Check that the weather files cover the same dates as the usage data.")
+        return
+    table, adjusted = weather_analysis(both, measure)
+    combined = table[table["Scope"] == ALL_PERIODS].set_index("Factor").loc[FACTORS].reset_index()
+    periods = [p for p in table["Scope"].unique() if p != ALL_PERIODS]
+    kpis({"Hours compared": f"{len(adjusted):,}", "Days": f"{adjusted['day'].nunique():,}",
+          "Periods": f"{len(periods)}", "Hours with rain": f"{(adjusted['raw ' + RAIN] > 0).sum():,}",
+          "Temperature range": f"{adjusted['raw Temperature (°C)'].min():.0f} to {adjusted['raw Temperature (°C)'].max():.0f} °C"})
+    st.caption(f"Periods: {', '.join(periods)}. Weather times are converted to local time to match the usage data. "
+               "The weather is for one location.")
+
+    # Headline answer
+    label = measure_name.split(" (")[0].lower()
+    normal_variation = adjusted["Usage vs normal (%)"].std()
+    clear = combined[combined["Clear"]]
+    if clear.empty:
+        st.success(f"**Answer: no clear weather effect on {label}.** Once the time of day and the season are taken "
+                   f"out, none of the five weather factors moves it by an amount that can be told apart from chance.")
+    else:
+        parts = [f"{row['Factor'].split(' (')[0].lower()} ({strength(row['r'])}, "
+                 f"{'higher' if row['r'] > 0 else 'lower'} when it is higher)" for _, row in clear.iterrows()]
+        top = clear.loc[clear["r"].abs().idxmax()]
+        by_period = table[(table["Factor"] == top["Factor"]) & (table["Scope"] != ALL_PERIODS)]
+        agree = int((np.sign(by_period["r"]) == np.sign(top["r"])).sum())
+        kind = "a possible weak" if strength(top["r"]) == "weak" else f"a {strength(top['r'])}"
+        st.warning(f"**Answer: {kind} weather effect on {label}.** It goes beyond chance for: "
+                   f"{', '.join(parts)}. For {top['Factor'].split(' (')[0].lower()}, a typical swing "
+                   f"({swing_text(top['Swing'], top['Factor'])}) changes {label} by about {top['Effect']:+.1f}%. "
+                   f"For comparison, {label} varies by about {normal_variation:.0f}% from hour to hour anyway. "
+                   f"The direction is the same in {agree} of {len(by_period)} periods. Many comparisons are made here "
+                   f"(five factors, four kinds of usage, two station choices), so treat a single result as a hint "
+                   f"unless it also appears for the other kinds of usage.")
+
+    # Raw vs adjusted
+    combined = combined.sort_values("r", key=abs)
+    order = list(combined["Factor"])
+
+    def dot_plot(data, low, high, r, title, **kwargs):
+        plot = pd.DataFrame({"Factor": data["Factor"], "r": data[r], "plus": data[high] - data[r],
+                             "minus": data[r] - data[low]})
+        for column in kwargs.pop("extra", []):
+            plot[column] = data[column].to_numpy()
+        fig = px.scatter(plot, x="r", y="Factor", error_x="plus", error_x_minus="minus", title=title,
+                         category_orders={"Factor": order, **kwargs.pop("category_orders", {})}, range_x=[-1, 1],
+                         labels={"r": "Link with usage (-1 to +1)", "Factor": ""}, **kwargs)
+        fig.update_traces(marker_size=11)
+        fig.add_vline(x=0, line_dash="dash", line_color="grey")
+        fig.update_layout(height=360)
+        return fig
+
+    left, right = st.columns(2)
+    show(dot_plot(combined, "Raw low", "Raw high", "Raw r", "Before taking out time of day and season"), left)
+    show(dot_plot(combined, "Low", "High", "r", "After taking them out (the fair test)"), right)
+    st.caption("Each dot is how closely a weather factor moves with usage, using all periods together. Dots right "
+               "of the dashed line mean usage is higher when that factor is higher, and dots left of it mean "
+               "lower. The lines are the 99% range: if a line crosses the dashed line, the link could be chance. "
+               "The left chart is misleading because the time of day and the season drive both sides, so only the "
+               "right chart is the fair test.")
+
+    st.subheader("Does the same thing happen in each period?")
+    each = table.copy()
+    scope_order = [ALL_PERIODS] + periods
+    each["Scope"] = pd.Categorical(each["Scope"], scope_order, ordered=True)
+    each = each.sort_values("Scope")
+    fig = dot_plot(each, "Low", "High", "r", "Link with usage in each period (fair test)", extra=["Scope"],
+                   facet_col="Scope", category_orders={"Scope": scope_order})
+    fig.update_layout(height=380)
+    fig.for_each_annotation(lambda a: a.update(text=a.text.split("=")[-1]))
+    show(fig)
+    st.caption("The same fair test run on all the data (left) and on each period alone. A real effect should "
+               "point the same way in most periods. A period with fewer days has longer lines, because less "
+               "data means less certainty.")
+
+    summary = pd.DataFrame({
+        "Weather factor": combined["Factor"],
+        "A typical swing": [swing_text(sw, f) for sw, f in zip(combined["Swing"], combined["Factor"])],
+        "Link": [strength(r) for r in combined["r"]],
+        "Direction (compared with normal)": ["-" if abs(r) < 0.1 else ("higher when it is higher" if r > 0 else "lower when it is higher")
+                                             for r in combined["r"]],
+        "Clear (beyond chance)": ["Yes" if c else "No" for c in combined["Clear"]],
+        f"Change in {label} for a typical swing (%)": combined["Effect"].round(1)}).iloc[::-1]
+    st.dataframe(summary.set_index("Weather factor"), width="stretch")
+    st.caption("A typical swing is how far the weather usually moves away from normal for that period and time "
+               "of day (one standard deviation). The last column shows how much the chosen usage measure changes "
+               "for such a swing.")
+
+    # One factor in detail
+    st.subheader("Look at one weather factor in detail")
+    factor = st.selectbox("Weather factor", FACTORS, index=FACTORS.index(RAIN))
+    name = factor.split(" (")[0].lower()
+    labels, group_order, group_title = weather_groups(adjusted, factor)
+    by_group = (adjusted.assign(Group=labels)
+                .groupby("Group")["Usage vs normal (%)"].agg(["mean", "size"]).reindex(group_order).dropna())
+    plot = pd.DataFrame({"Group": [f"{g}<br>({int(n):,} hours)" for g, n in zip(by_group.index, by_group["size"])],
+                         "Usage vs normal (%)": by_group["mean"].values})
+    fig = px.bar(plot, x="Group", y="Usage vs normal (%)", text_auto="+.1f",
+                 title=f"Usage compared with normal, by {name}",
+                 labels={"Group": group_title, "Usage vs normal (%)": "Usage compared with normal for that hour (%)"})
+    fig.add_hline(y=0, line_color="grey")
+    fig.update_layout(height=380)
+    show(fig)
+    row = combined[combined["Factor"] == factor].iloc[0]
+    st.caption(f"A bar at 0 means usage was exactly normal for that period and time of day. For {name} the link is "
+               f"{strength(row['r'])} (r = {row['r']:+.2f}, 99% range {row['Low']:+.2f} to {row['High']:+.2f}), "
+               f"so the effect is {'clear' if row['Clear'] else 'not clear'}.")
+
+    # Day by day, so the pattern can be checked by eye
+    key = f"raw {factor}"
+    daily_weather = adjusted.groupby("day")[key].sum() if factor == RAIN else adjusted.groupby("day")[key].mean()
+    daily_usage = adjusted.groupby("day")["Usage vs normal (%)"].mean()
+    days = pd.DataFrame({"Time": daily_usage.index, "Usage": daily_usage.values, "Weather": daily_weather.values})
+    day_label = "Total rain per day (mm)" if factor == RAIN else f"Average {factor}"
+    left, right = st.columns(2)
+    show(day_bars(days, "Usage", "Usage compared with normal, by day", "Usage compared with normal (%)",
+                  color="#2ca02c"), left)
+    show(day_bars(days, "Weather", f"{name.capitalize()}, by day", day_label), right)
+    st.caption("Compare the two charts day by day. Gaps are days without data. If the weather really mattered, "
+               "the days with the most rain (or the most extreme value) would stand out in the usage chart too.")
+
+    with st.expander("Things to keep in mind"):
+        st.markdown(
+            "- Only a few weeks of data are available (about 4 days in March, 11 in September and 18 in "
+            "October), and rain is light and patchy, so small effects could be missed.\n"
+            "- The weather comes from **one location**, while the base stations are spread out and their "
+            "positions are not in the dataset.\n"
+            "- **Time zones**: the weather files use different clocks (March and September are in GMT, October "
+            "is in GMT+1). Each is converted using the time zone in its own header to local time. The usage "
+            "data does not state its time zone, but its daily pattern does not shift between March and "
+            "September, which means it follows local clock time including daylight saving.\n"
+            "- Five weather factors are tested, so one of them could look clear by chance. A finding is more "
+            "believable if it shows up for several kinds of usage (try the selector above) and in most periods.\n"
+            "- A link between two things does not prove one causes the other, and no link here does not prove "
+            "that weather can never matter (for example during a storm).\n"
+            "- Weekdays and weekends are treated as two kinds of day. Holidays or events on particular days "
+            "are not known and could affect usage as well.")
+
+
 # App
 # Maps sidebar names to page functions, so adding a page only needs one new entry here.
 PAGES = {
@@ -787,6 +1218,7 @@ PAGES = {
     "Saving opportunities": saving_page,
     "Base station explorer": explorer_page,
     "Urban or rural guess": site_type_page,
+    "Weather effects": weather_page,
 }
 
 
@@ -800,8 +1232,11 @@ def main():
                                              "first and last days are partial. Averages over those days would "
                                              "depend on which stations happened to report, so they are left out.")
     # Show a readable message if the file has the wrong columns or format, instead of a traceback.
+    network_files = tuple((f.name, f.getvalue()) for f in files) or None
+    # The weather page needs the data for all days, so it loads it again with these same files.
+    st.session_state["network_files"] = network_files
     try:
-        df, sec, source = load_data(tuple((f.name, f.getvalue()) for f in files) or None, only_complete)
+        df, sec, source = load_data(network_files, only_complete)
     except Exception as err:
         st.error(f"Could not load data: {err}")
         st.stop()
